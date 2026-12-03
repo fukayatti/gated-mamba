@@ -1,0 +1,24 @@
+[project]
+name = "gated-mamba"
+version = "0.1.0"
+description = "Mamba-style selective state space model built only from differentiable logic gates (Griffith LUTs)"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "griffith-logic>=0.1.0",
+    "torch>=2.8.0",
+]
+
+# CPU-only PyTorch (do not pull NVIDIA/CUDA wheels)
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

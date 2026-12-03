@@ -1,0 +1,83 @@
+# gated-mamba
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/fukayatti/gated-mamba/blob/main/colab/gated_mamba_colab.ipynb)
+
+Mamba 風の選択的状態空間モデル (SSM) を、[Griffith](https://github.com/tsukushi-gate/Griffith) の
+微分可能な論理ゲート (LUT) **だけ**で作る研究用の概念実証。
+
+```
+f_t = F(x_t), u_t = U(x_t)          # 忘却ゲートと書き込み候補は「今の入力だけ」から LUT で計算
+s_t = MUX(f_t, s_{t-1}, u_t)        # = f_t·s_{t-1} + (1-f_t)·u_t
+```
+
+- ゲートが前の状態に依存しないので、学習時は**並列プレフィックススキャン**で全時刻を O(log T) 段で計算できる
+- 推論時 (hard) は MUX / AND / XOR だけの回路になり、**状態は固定ビット数・KV キャッシュ不要のストリーミング処理**になる
+- 並列スキャンと 1 ステップずつの逐次再帰は hard でビット単位に一致する (`tests/`)
+
+## ブロック構成
+
+```
+x ─ channel_mix_in ─┬─ z ───────────────────────────────────┐
+                    └─ v ─ shift(過去3トークン) ─┬─ F → f ┐   AND ─ channel_mix_out ─ XOR(x) ─ out
+                                                 └─ U → u ┴─ scan → s ┘
+```
+
+`shift` は Mamba の causal conv1d に相当し、回路ではシフトレジスタになる。
+
+## ファイル
+
+| ファイル | 中身 |
+|---|---|
+| `logic_ssm.py` | Logic Selective SSM 本体 (並列スキャン、LUT6 忘却ゲート、多時間スケール初期化、温度学習) |
+| `gm_tasks.py` | Tiny Shakespeare 文字 LM と、記憶だけを測る選択的コピー |
+| `train.py` | 学習 (プリセット、warmup + cosine LR、soft→hard_st 切替、best 保存、途中再開、CPU/GPU) |
+| `colab/gated_mamba_colab.ipynb` | Colab 用ノートブック (選択的コピー + Shakespeare の比較一式) |
+| `tests/` | スキャンの等価性・因果性・タスク生成・学習の再開のテスト |
+
+## 使い方
+
+### ローカル (CPU)
+
+`pyproject.toml` で torch を CPU 版に固定している (NVIDIA / CUDA 系パッケージは入れない)。
+
+```bash
+uv sync
+uv run pytest -q
+uv run python train.py --preset small --task shakespeare --steps 1500
+uv run python train.py --preset copy --task selective_copy --steps 3000   # LUT6 は CPU だと重い
+```
+
+### Colab (GPU)
+
+上のバッジから開き、ランタイムを GPU にして上から実行する。結果は Google Drive の
+`MyDrive/gated-mamba/runs/` に保存され、切断後に同じセルを再実行すると途中から再開する。
+
+## これまでの結果 (ローカル CPU, Tiny Shakespeare, 1,500 ステップ, 約 1,900 ゲート)
+
+val bpc (低いほど良い)。参考: 一様分布 6.02 / ユニグラム 4.83 / バイグラム 3.58。
+
+| モデル | soft | hard (回路) | 記憶の寄与 |
+|---|---|---|---|
+| Toeplitz Mixer (Griffith `LogicSeqMixerLM`) | 3.53 | 3.85 | – |
+| Logic SSM + shift (2 seeds) | 3.55 | 3.87 | 0.035 |
+| 〃 + hard_st 学習 (2 seeds) | 3.66 | 3.89 | 0.31 |
+| 〃 + soft→hard_st 2 段階 (1000 で切替, 2 seeds) | 3.71 | 3.88 | ≈0.02 |
+
+「記憶の寄与」は前ステップの状態を無視させたときの hard bpc の悪化幅。
+
+わかっていること:
+- 回路化 (soft → hard) で約 0.3 bpc 劣化する。hard_st 学習で 0.2 程度まで縮むが、学習が遅くなる
+- 通常の学習ではモデルが再帰的な記憶をほとんど使わない。2 入力 LUT の忘却ゲートは保持率 3/4 (≈4 ステップ) 以上を
+  選択的に表現できないのが一因と考え、LUT6 の忘却ゲート (保持率 最大 63/64) を導入した
+- 1,900 ゲート規模ではバイグラムを下回れていない。Colab で規模と学習時間を上げて検証中
+
+## 今後の候補
+
+- 浮動小数点の教師モデルからの蒸留
+- 回路 (hard) の bpc を直接報酬にした進化戦略による仕上げ
+  ([Evolution Strategies at Scale, arXiv:2509.24372](https://arxiv.org/abs/2509.24372)、Griffith の `EGGROLLOptimizer`)
+- 状態を多ビットのカウンタにする
+
+## ライセンス
+
+MIT。依存する [Griffith](https://github.com/tsukushi-gate/Griffith) は Apache-2.0。
