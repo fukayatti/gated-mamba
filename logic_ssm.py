@@ -61,6 +61,15 @@ def sequential_scan(f: torch.Tensor, u: torch.Tensor, s0: torch.Tensor | None = 
     return torch.stack(out, dim=1)
 
 
+def binarize_ste(x: torch.Tensor) -> torch.Tensor:
+    """順伝播は 0/1 にしきい値処理し、逆伝播は勾配をそのまま通す (straight-through estimator).
+
+    BitNet と同じく「学習中から本番 (回路) と同じ離散値で順伝播する」ための部品。
+    入力がすでに {0,1} なら恒等写像なので、hard (eval) の回路には影響しない。
+    """
+    return x + ((x > 0.5).to(x.dtype) - x).detach()
+
+
 @dataclass
 class LogicSSMLMConfig:
     vocab_size: int = 65
@@ -79,7 +88,12 @@ class LogicSSMLMConfig:
     f_n_inputs: int | None = None
     f_parameterization: str | None = None
     f_depth: int = 1
-    learn_tau: bool = False             # 出力ロジットの温度を学習 (回路の argmax は不変)
+    learn_tau: bool = False             # soft 出力の温度を学習 (hard では使わず、train.py が hard 出力で較正する)
+    # 学習中の順伝播を回路と同じ 0/1 にする範囲 (逆伝播は straight-through):
+    #   'none'  — 従来どおり連続値
+    #   'state' — 忘却ゲート f と書き込み候補 u (= 再帰の状態 s も 0/1 になる)
+    #   'block' — state に加え、埋め込み・ブロックの入出力 (z, channel_mix_out) も 0/1
+    binarize: str = 'none'
     selection: str = 'soft'     # 'soft' | 'hard_st' | 'gumbel_st' (学習時のゲート選択。回路は同一)
     f_init: str = 'randn'       # 'randn' | 'multiscale' (忘却ゲートを保持寄りの時間スケールに分けて初期化)
     f_init_scale: float = 2.0
@@ -107,12 +121,19 @@ class LogicSSMBlock(nn.Module):
             f_kwargs['n_inputs'] = cfg.f_n_inputs
         if cfg.f_parameterization is not None:
             f_kwargs['parameterization'] = cfg.f_parameterization
+        if f_kwargs['parameterization'] not in ('softmax', 'warp'):
+            # hard_st は softmax/warp 専用。independent の忘却ゲートは soft 選択のまま
+            # (binarize='state' 以上なら順伝播では結局 0/1 になる)
+            f_kwargs['selection'] = 'soft'
         self.f_gate = LutStack(gate_in, [S] * cfg.f_depth, **f_kwargs)
         self.u_gate = LutStack(gate_in, [S], **lut_kwargs)
         if cfg.f_init == 'multiscale':
             self._multiscale_init(cfg.f_init_scale)
         self.channel_mix_out = LutStack(S, [cfg.d_channels], **lut_kwargs)
         self.use_sequential = False  # True で逐次再帰 (ストリーミング検証用)
+        assert cfg.binarize in ('none', 'state', 'block'), cfg.binarize
+        self.bin_state = cfg.binarize in ('state', 'block')
+        self.bin_block = cfg.binarize == 'block'
 
     @torch.no_grad()
     def _multiscale_init(self, scale: float) -> None:
@@ -145,10 +166,17 @@ class LogicSSMBlock(nn.Module):
         v = v.reshape(B * T, -1)
         f = self.f_gate(v).reshape(B, T, -1)
         u = self.u_gate(v).reshape(B, T, -1)
+        if self.bin_state:
+            f, u = binarize_ste(f), binarize_ste(u)
         scan = sequential_scan if self.use_sequential else selective_scan
         s = scan(f, u)
-        y = _soft_and(z.reshape(B, T, -1), s)
+        z = z.reshape(B, T, -1)
+        if self.bin_block:
+            z = binarize_ste(z)
+        y = _soft_and(z, s)
         out = self.channel_mix_out(y.reshape(B * T, -1)).reshape(B, T, D)
+        if self.bin_block:
+            out = binarize_ste(out)
         return _soft_xor(x, out)
 
 
@@ -183,11 +211,17 @@ class LogicSSMLM(nn.Module):
         emb = self.embedding(x)
         if self.pos is not None:
             emb = torch.cat([emb, self.pos(T).unsqueeze(0).expand(B, -1, -1)], dim=-1)
+        if self.config.binarize == 'block':
+            emb = binarize_ste(emb)
         h = self.embed_proj(emb.reshape(B * T, -1)).reshape(B, T, -1)
+        if self.config.binarize == 'block':
+            h = binarize_ste(h)
         for blk in self.blocks:
             h = blk(h)
         m = self.head(h.reshape(B * T, -1))
         logits = self.group_sum(m)
-        if self.log_tau_scale is not None:
-            logits = logits * self.log_tau_scale.exp()  # 正のスカラー倍なので argmax (=回路の出力) は不変
+        if self.log_tau_scale is not None and self.training:
+            # 学習した温度は soft 出力用。hard の整数票数に掛けると過信して損失が爆発するので、
+            # hard では掛けず train.py が hard 出力に合わせて較正する (正のスカラー倍なので argmax は不変)
+            logits = logits * self.log_tau_scale.exp()
         return logits.reshape(B, T, self.config.vocab_size)

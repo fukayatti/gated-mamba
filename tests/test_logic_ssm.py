@@ -72,7 +72,7 @@ def test_selective_copy_batch():
     assert mask.sum() == 16 * 8
 
 
-@pytest.mark.parametrize('preset,task', [('small', 'shakespeare'), ('copy_lut2', 'selective_copy')])
+@pytest.mark.parametrize('preset,task', [('small', 'shakespeare'), ('copy_lut2', 'selective_copy'), ('lut6_ste_hardst', 'shakespeare')])
 def test_train_smoke_and_resume(tmp_path, preset, task):
     common = [sys.executable, 'train.py', '--preset', preset, '--task', task, '--eval-every', '2',
               '--eval-batches', '1', '--batch', '4', '--ctx', '32', '--warmup', '1', '--switch-frac', '0.5',
@@ -81,3 +81,50 @@ def test_train_smoke_and_resume(tmp_path, preset, task):
     r = subprocess.run(common + ['--steps', '4'], cwd=ROOT, check=True, capture_output=True, text=True)
     assert 'resumed from step 2' in r.stdout
     assert (tmp_path / 'run' / 'summary.json').exists()
+
+
+@pytest.mark.parametrize('level', ['state', 'block'])
+def test_binarize_makes_training_forward_binary_and_keeps_gradients(level):
+    torch.manual_seed(0)
+    m = LogicSSMLM(LogicSSMLMConfig(shift=3, binarize=level, **LUT6_F)).train()
+    seen = {}
+    blk = m.blocks[0]
+    orig = blk.forward
+
+    def spy(x):
+        import logic_ssm
+        scan = logic_ssm.selective_scan
+
+        def capture(f, u, s0=None):
+            seen['f'], seen['u'] = f, u
+            return scan(f, u, s0)
+        logic_ssm.selective_scan = capture
+        try:
+            return orig(x)
+        finally:
+            logic_ssm.selective_scan = scan
+    blk.forward = spy
+    x = torch.randint(0, 65, (2, 32))
+    m(x).sum().backward()
+    for k in ('f', 'u'):
+        assert set(seen[k].unique().tolist()) <= {0.0, 1.0}, k
+    grads = [p.grad for p in blk.f_gate.parameters()]
+    assert all(g is not None and g.abs().sum() > 0 for g in grads)  # straight-through で勾配が届く
+
+
+def test_hard_st_with_lut6_forget_gate_builds():
+    m = LogicSSMLM(LogicSSMLMConfig(shift=3, selection='hard_st', binarize='block', **LUT6_F))
+    assert m.blocks[0].f_gate.layers[0].selection == 'soft'
+    assert m.blocks[0].u_gate.layers[0].selection == 'hard_st'
+
+
+def test_learned_tau_is_not_applied_in_hard_mode():
+    torch.manual_seed(0)
+    m = LogicSSMLM(LogicSSMLMConfig(learn_tau=True))
+    with torch.no_grad():
+        m.log_tau_scale.fill_(3.0)
+    m.eval()
+    x = torch.randint(0, 65, (2, 16))
+    with torch.no_grad():
+        logits = m(x)
+    assert torch.equal(logits, logits.round())  # hard は整数の票数のまま (温度を掛けていない)
