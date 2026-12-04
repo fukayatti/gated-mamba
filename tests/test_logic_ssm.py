@@ -128,3 +128,26 @@ def test_learned_tau_is_not_applied_in_hard_mode():
     with torch.no_grad():
         logits = m(x)
     assert torch.equal(logits, logits.round())  # hard は整数の票数のまま (温度を掛けていない)
+
+
+@pytest.mark.parametrize('k', [1, 2, 8])
+def test_recall_tasks(k):
+    from gm_tasks import build_task
+    task = build_task(f'recall_k{k}')
+    x, y, mask = task.get_batch('train', 8, 64, torch.Generator().manual_seed(0))
+    L = 64 - k
+    assert (x[:, :L] >= 2).sum(1).eq(k).all()
+    assert (x[:, L:] == 1).all()
+    assert torch.equal(y[:, L:], x[:, :L][x[:, :L] >= 2].reshape(8, k))
+    assert mask.sum() == 8 * k
+
+
+@pytest.mark.parametrize('preset,task', [('mem_lut6', 'recall_k2'), ('mem_mixer', 'recall_k1'),
+                                         ('wide_lut6_ste_hardst', 'shakespeare')])
+def test_new_presets_train(tmp_path, preset, task):
+    r = subprocess.run([sys.executable, 'train.py', '--preset', preset, '--task', task, '--steps', '2',
+                        '--eval-every', '2', '--eval-batches', '1', '--batch', '4', '--ctx', '32',
+                        '--warmup', '1', '--out', str(tmp_path / 'run')],
+                       cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-2000:]
+    assert (tmp_path / 'run' / 'summary.json').exists()

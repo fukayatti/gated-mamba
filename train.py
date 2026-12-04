@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 import logic_ssm
 from logic_ssm import LogicSSMLM, LogicSSMLMConfig
-from gm_tasks import Shakespeare, build_task
+from gm_tasks import TASKS, Shakespeare, build_task
 
 LN2 = math.log(2)
 
@@ -54,6 +54,10 @@ PRESETS = {
     'lut6_ste_hardst': dict(kind='ssm', d_emb=64, d_channels=256, state_width=128, n_blocks=4, shift=3,
                             f_n_inputs=6, f_parameterization='independent', f_init='multiscale',
                             learn_tau=True, group_factor=16, binarize='block', selection='hard_st'),
+    # 幅 2 倍 (約 7,700 ゲート): 頭打ちが容量不足かを確かめる
+    'wide_lut6_ste_hardst': dict(kind='ssm', d_emb=64, d_channels=512, state_width=256, n_blocks=4, shift=3,
+                                 f_n_inputs=6, f_parameterization='independent', f_init='multiscale',
+                                 learn_tau=True, group_factor=16, binarize='block', selection='hard_st'),
     # 比較用: 同程度の規模の Toeplitz Mixer (固定窓の畳み込み、再帰なし)
     'mixer_full': dict(kind='mixer', d_emb=64, d_channels=256, channel_hidden=256, n_blocks=4, token_kernels=(3, 8, 16, 32),
                        group_factor=16),
@@ -63,6 +67,16 @@ PRESETS = {
                  learn_tau=True, group_factor=16),
     'copy_lut2': dict(kind='ssm', d_emb=16, d_channels=128, state_width=64, n_blocks=2, shift=3,
                       f_init='multiscale', learn_tau=True, group_factor=16),
+    # 記憶テスト (recall_k*) 用: 回路そのものを学習する設定 + 位置情報 (何番目を答えるかを知るため)
+    'mem_lut6': dict(kind='ssm', d_emb=16, d_channels=128, state_width=64, n_blocks=2, shift=3,
+                     f_n_inputs=6, f_parameterization='independent', f_init='multiscale',
+                     learn_tau=True, group_factor=16, binarize='block', selection='hard_st',
+                     positional='learned_bits'),
+    'mem_lut2': dict(kind='ssm', d_emb=16, d_channels=128, state_width=64, n_blocks=2, shift=3,
+                     f_init='multiscale', learn_tau=True, group_factor=16, binarize='block',
+                     selection='hard_st', positional='learned_bits'),
+    'mem_mixer': dict(kind='mixer', d_emb=16, d_channels=128, channel_hidden=128, n_blocks=2,
+                      token_kernels=(3, 8, 16, 32), group_factor=16, selection='hard_st'),
     'copy_mixer': dict(kind='mixer', d_emb=16, d_channels=128, channel_hidden=128, n_blocks=2, token_kernels=(3, 8, 16, 32),
                        group_factor=16),
 }
@@ -188,7 +202,7 @@ def sample(model, task, device, n=400, ctx=128, seed=0, scale: float = 1.0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--preset', choices=list(PRESETS), default='small')
-    ap.add_argument('--task', choices=['shakespeare', 'selective_copy'], default='shakespeare')
+    ap.add_argument('--task', choices=TASKS, default='shakespeare')
     ap.add_argument('--steps', type=int, default=1500)
     ap.add_argument('--batch', type=int, default=64)
     ap.add_argument('--ctx', type=int, default=64)

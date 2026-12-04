@@ -32,7 +32,8 @@ x ─ channel_mix_in ─┬─ z ───────────────�
 | `gm_tasks.py` | Tiny Shakespeare 文字 LM と、記憶だけを測る選択的コピー |
 | `train.py` | 学習 (プリセット、warmup + cosine LR、soft→hard_st 切替、学習中の 0/1 化、hard の温度較正、best 保存、途中再開、CPU/GPU) |
 | `reeval.py` | 保存済みランを hard の温度を較正し直して再評価 |
-| `colab/gated_mamba_colab.ipynb` | Colab 用ノートブック (選択的コピー + Shakespeare の比較一式) |
+| `colab/gated_mamba_colab.ipynb` | Colab 用ノートブック (実験 A〜C: 規模拡大と回路化対策) |
+| `colab/next_experiments.ipynb` | 次の実験 D1〜D3 (Mixer の公平な比較 / 記憶テスト / 幅 2 倍) |
 | `tests/` | スキャンの等価性・因果性・タスク生成・学習の再開のテスト |
 
 ## 使い方
@@ -80,6 +81,23 @@ val bpc (低いほど良い)。参考: 一様分布 6.02 / ユニグラム 4.83 
 - 対策として、BitNet と同じく学習中から回路と同じ離散値で順伝播する `--binarize` (straight-through) と
   `--selection hard_st` を追加した。あわせて、soft 用に学習した温度を hard に掛けていた評価の不具合を直し、
   hard の bpc は hard 出力に合わせて温度を較正してから測るようにした
+
+
+### 回路そのものを学習する (実験 C)
+
+学習中の順伝播を回路と同じにする (`--selection hard_st` でゲート選択を argmax に、`--binarize block` で
+状態・ブロック出力を 0/1 に。逆伝播は straight-through)。BitNet と同じ発想。
+
+| モデル (4,368 ゲート) | hard bpc (回路) | 記憶の寄与 | soft と hard の差 |
+|---|---|---|---|
+| Toeplitz Mixer (soft で学習) | 3.74 | – | 0.64 |
+| SSM (soft で学習) | 4.72 | ≈0 | 崩壊 |
+| SSM + 0/1 化 + hard_st, 忘却ゲート LUT2 | 3.64 | 0.35 | 0 |
+| SSM + 0/1 化 + hard_st, 忘却ゲート LUT6 | **3.63** | **0.48** | 0 |
+
+- 回路化での劣化がゼロになり、SSM の回路が初めて Mixer を上回った。論理ゲートの SSM が実際に記憶を使っている
+- 4,000 ステップ前後で頭打ち。バイグラム (3.58) にはまだ届かない
+- 次: Mixer も hard_st で学習した公平な比較、記憶テスト、幅 2 倍 (`colab/next_experiments.ipynb`)
 
 ## 今後の候補
 

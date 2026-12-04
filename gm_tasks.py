@@ -71,9 +71,17 @@ class SelectiveCopy:
         return x, y, mask
 
 
+# 記憶テストの段階: 覚える記号の数 k を 1 → 2 → 8 と増やす。
+#   k=1: ノイズの中の 1 記号を最後に答える。「記号のときだけ書き込み、ノイズでは保持」のラッチ 1 つで解ける最低限の確認
+#   k=8: Mamba 論文の選択的コピー。何番目を答えるかを知るため位置情報 (positional) が要る
+TASKS = ['shakespeare', 'selective_copy', 'recall_k1', 'recall_k2', 'recall_k8']
+
+
 def build_task(name: str):
     if name == 'shakespeare':
         return Shakespeare()
     if name == 'selective_copy':
         return SelectiveCopy()
+    if name.startswith('recall_k'):
+        return SelectiveCopy(n_data=8, k=int(name.removeprefix('recall_k')))
     raise ValueError(name)
