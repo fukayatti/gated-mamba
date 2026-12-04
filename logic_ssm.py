@@ -72,7 +72,8 @@ def binarize_ste(x: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class LogicSSMLMConfig:
-    vocab_size: int = 65
+    vocab_size: int = 65                # 出力クラス数 (LM では語彙、分類ではクラス数)
+    in_bits: int = 0                    # >0 なら埋め込みを使わず、時刻ごとの 0/1 ビット列 (B, T, in_bits) を直接入力する
     d_emb: int = 32
     context_len: int = 64
     d_channels: int = 96
@@ -188,11 +189,12 @@ class LogicSSMLM(nn.Module):
         self.config = cfg
         lut_kwargs = dict(n_inputs=cfg.n_inputs, gumbel=cfg.gumbel, selection=cfg.selection,
                           parameterization=cfg.parameterization)
-        self.embedding = LogicEmbedding(cfg.vocab_size, cfg.d_emb)
+        self.embedding = LogicEmbedding(cfg.vocab_size, cfg.d_emb) if not cfg.in_bits else None
+        in_w = cfg.in_bits or cfg.d_emb
         self.pos = (LearnedPositionBits(cfg.context_len + 2, cfg.n_pos_bits)
                     if cfg.positional == 'learned_bits' else None)
         pos_w = cfg.n_pos_bits if self.pos is not None else 0
-        self.embed_proj = LutStack(cfg.d_emb + pos_w, [cfg.d_channels], **lut_kwargs)
+        self.embed_proj = LutStack(in_w + pos_w, [cfg.d_channels], **lut_kwargs)
         self.blocks = nn.ModuleList([LogicSSMBlock(cfg, lut_kwargs) for _ in range(cfg.n_blocks)])
         self.head = LutStack(cfg.d_channels, list(cfg.m_layer_sizes), **lut_kwargs)
         self.group_sum = GroupSum(k=cfg.vocab_size, tau=cfg.tau)
@@ -207,8 +209,8 @@ class LogicSSMLM(nn.Module):
         return sum(m.out_dim for m in self.modules() if isinstance(m, LutLayer))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, T = x.shape
-        emb = self.embedding(x)
+        B, T = x.shape[:2]
+        emb = self.embedding(x) if self.embedding is not None else x  # in_bits モードでは x がそのまま 0/1 ビット
         if self.pos is not None:
             emb = torch.cat([emb, self.pos(T).unsqueeze(0).expand(B, -1, -1)], dim=-1)
         if self.config.binarize == 'block':

@@ -151,3 +151,31 @@ def test_new_presets_train(tmp_path, preset, task):
                        cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-2000:]
     assert (tmp_path / 'run' / 'summary.json').exists()
+
+
+def test_stitch_segments_rebuilds_continuous_signal():
+    import numpy as np
+    from gm_har import HOP, WINDOW, stitch_segments
+    rng = np.random.default_rng(0)
+    sig = rng.normal(size=(9, HOP * 6)).astype(np.float32)          # 1 本の連続記録
+    wins = np.stack([sig[:, i * HOP:i * HOP + WINDOW] for i in range(5)])
+    other = rng.normal(size=(2, 9, WINDOW)).astype(np.float32)       # つながらない窓 (別の記録)
+    x = np.concatenate([wins, other])
+    y = np.array([3] * 5 + [3, 1])
+    s = np.array([7] * 7)
+    segs = stitch_segments(x, y, s)
+    assert len(segs) == 3
+    assert np.array_equal(segs[0][0], sig)                           # 5 窓 → 元の連続信号に戻る
+    assert [g[1] for g in segs] == [3, 3, 1]
+
+
+def test_bit_input_model_streams_bit_exact():
+    torch.manual_seed(0)
+    m = LogicSSMLM(LogicSSMLMConfig(vocab_size=6, in_bits=72, d_channels=64, state_width=32,
+                                    m_layer_sizes=[96], binarize='block', selection='hard_st', **LUT6_F)).eval()
+    x = (torch.rand(2, 50, 72) > 0.5).float()
+    with torch.no_grad():
+        a = m(x)
+        m.set_sequential(True)
+        b = m(x)
+    assert a.shape == (2, 50, 6) and torch.equal(a, b)
