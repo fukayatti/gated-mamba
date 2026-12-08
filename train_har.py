@@ -106,6 +106,7 @@ def logits_of(model, x, scale=1.0):
 
 
 SMOOTH = HZ // 2  # 多数決をとる長さ (0.5 秒)
+EVAL_BATCH = 64   # 評価・較正で一度に流す窓の数 (har_wide + LUT6 で 1024 本を一度に流すと T4 の 15GB を超えた)
 
 
 def smooth_preds(pred: torch.Tensor, n_classes: int, k: int = SMOOTH) -> torch.Tensor:
@@ -122,9 +123,10 @@ def latency(ok: np.ndarray, hold: int = HZ // 2):
 
 
 @torch.no_grad()
-def evaluate(model, data: HAR, split: str, inp: str, device, scale=1.0, batch=256, full=False):
+def evaluate(model, data: HAR, split: str, inp: str, device, scale=1.0, batch=None, full=False):
     """split の評価指標. full=True でストリーム・切り替えの指標も計算する (テスト用)."""
     model.eval()
+    batch = batch or EVAL_BATCH
     idx = 0 if inp == 'bits' else 1
     C = data.n_classes
     checkpoints = [16, 32, 64, 128]
@@ -186,7 +188,9 @@ def calibrate_scale(model, data: HAR, inp: str, device) -> float:
     model.eval()
     x, r, y = data.windows['train']
     gen = np.random.default_rng(0).choice(len(y), size=min(1024, len(y)), replace=False)
-    lg = model(torch.from_numpy(x[gen]).to(device))[:, -1].float()
+    # 一度に流すと幅の広いモデル (LUT6) で GPU メモリが溢れるので小分けにする
+    lg = torch.cat([model(torch.from_numpy(x[gen[a:a + EVAL_BATCH]]).to(device))[:, -1].float()
+                    for a in range(0, len(gen), EVAL_BATCH)])
     t = torch.from_numpy(y[gen]).to(device)
     scales = torch.logspace(-2, 1.5, 71).tolist()
     losses = [F.cross_entropy(lg * s, t).item() for s in scales]
