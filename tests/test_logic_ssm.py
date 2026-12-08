@@ -179,3 +179,26 @@ def test_bit_input_model_streams_bit_exact():
         m.set_sequential(True)
         b = m(x)
     assert a.shape == (2, 50, 6) and torch.equal(a, b)
+
+
+def test_smooth_preds_is_causal_majority():
+    from train_har import smooth_preds
+    pred = torch.tensor([[0, 0, 1, 1, 1, 2, 1, 1]])
+    out = smooth_preds(pred, 3, k=3)
+    # 各時刻で直近 3 つの多数決 (同数のときは番号の小さいクラス)
+    assert out.tolist() == [[0, 0, 0, 1, 1, 1, 1, 1]]
+    # 未来を見ていない: 後ろを書き換えても前の出力は変わらない
+    pred2 = pred.clone(); pred2[0, 6:] = 2
+    assert torch.equal(smooth_preds(pred2, 3, k=3)[:, :6], out[:, :6])
+
+
+def test_taps_model_is_causal_and_streams_bit_exact():
+    torch.manual_seed(0)
+    m = LogicSSMLM(LogicSSMLMConfig(vocab_size=6, in_bits=72, d_channels=64, state_width=32, m_layer_sizes=[96],
+                                    taps=(1, 2, 4, 8, 16, 32), binarize='block', selection='hard_st', **LUT6_F)).eval()
+    x = (torch.rand(2, 80, 72) > 0.5).float()
+    with torch.no_grad():
+        a = m(x)
+        assert torch.equal(a[:, :40], m(x[:, :40]))     # 因果的
+        m.set_sequential(True)
+        assert torch.equal(a, m(x))                      # 逐次処理とビット一致

@@ -99,6 +99,9 @@ class LogicSSMLMConfig:
     f_init: str = 'randn'       # 'randn' | 'multiscale' (忘却ゲートを保持寄りの時間スケールに分けて初期化)
     f_init_scale: float = 2.0
     shift: int = 0              # Mamba の causal conv1d 相当: 過去 shift トークン分の v を連結 (回路ではシフトレジスタ)
+    # taps を指定すると shift の代わりに「とびとびの過去」(例 (1, 2, 4, 8, 16, 32) サンプル前) の v を連結する。
+    # 回路では最大遅延ぶんのシフトレジスタ (S × max(taps) ビット) になる
+    taps: tuple[int, ...] = ()
     tau: float = 1.0
     gumbel: bool = True
 
@@ -115,8 +118,9 @@ class LogicSSMBlock(nn.Module):
         super().__init__()
         S = cfg.state_width
         self.channel_mix_in = LutStack(cfg.d_channels, [2 * S], **lut_kwargs)
-        self.shift = cfg.shift
-        gate_in = S * (1 + cfg.shift)
+        self.delays = tuple(cfg.taps) if cfg.taps else tuple(range(1, cfg.shift + 1))
+        assert all(d >= 1 for d in self.delays), self.delays
+        gate_in = S * (1 + len(self.delays))
         f_kwargs = dict(lut_kwargs)
         if cfg.f_n_inputs is not None:
             f_kwargs['n_inputs'] = cfg.f_n_inputs
@@ -161,9 +165,9 @@ class LogicSSMBlock(nn.Module):
         h = self.channel_mix_in(x.reshape(B * T, D))
         z, v = h.chunk(2, dim=-1)
         v = v.reshape(B, T, -1)
-        if self.shift:
+        if self.delays:
             # 因果的トークンシフト: [v_t, v_{t-1}, ..., v_{t-k}] (足りない分は 0)
-            v = torch.cat([v] + [nn.functional.pad(v, (0, 0, k, 0))[:, :T] for k in range(1, self.shift + 1)], dim=-1)
+            v = torch.cat([v] + [nn.functional.pad(v, (0, 0, k, 0))[:, :T] for k in self.delays], dim=-1)
         v = v.reshape(B * T, -1)
         f = self.f_gate(v).reshape(B, T, -1)
         u = self.u_gate(v).reshape(B, T, -1)
