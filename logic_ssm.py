@@ -203,6 +203,9 @@ class LogicSSMLM(nn.Module):
         self.head = LutStack(cfg.d_channels, list(cfg.m_layer_sizes), **lut_kwargs)
         self.group_sum = GroupSum(k=cfg.vocab_size, tau=cfg.tau)
         self.log_tau_scale = nn.Parameter(torch.zeros(())) if cfg.learn_tau else None
+        # 入口 (埋め込み / embed_proj 出力) の 0/1 化。ブロックの bin_state / bin_block と同じく、
+        # 学習中に切り替えられるよう属性で持つ (train_har.py の --harden-steps が使う)
+        self.bin_input = cfg.binarize == 'block'
 
     def set_sequential(self, flag: bool) -> None:
         for blk in self.blocks:
@@ -217,10 +220,10 @@ class LogicSSMLM(nn.Module):
         emb = self.embedding(x) if self.embedding is not None else x  # in_bits モードでは x がそのまま 0/1 ビット
         if self.pos is not None:
             emb = torch.cat([emb, self.pos(T).unsqueeze(0).expand(B, -1, -1)], dim=-1)
-        if self.config.binarize == 'block':
+        if self.bin_input:
             emb = binarize_ste(emb)
         h = self.embed_proj(emb.reshape(B * T, -1)).reshape(B, T, -1)
-        if self.config.binarize == 'block':
+        if self.bin_input:
             h = binarize_ste(h)
         for blk in self.blocks:
             h = blk(h)

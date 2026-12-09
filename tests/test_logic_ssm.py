@@ -202,3 +202,24 @@ def test_taps_model_is_causal_and_streams_bit_exact():
         assert torch.equal(a[:, :40], m(x[:, :40]))     # 因果的
         m.set_sequential(True)
         assert torch.equal(a, m(x))                      # 逐次処理とビット一致
+
+
+def test_set_hardness_extremes():
+    from train_har import set_hardness
+    m = LogicSSMLM(LogicSSMLMConfig(vocab_size=6, in_bits=72, d_channels=64, state_width=32, m_layer_sizes=[96],
+                                    binarize='block', selection='hard_st', **LUT6_F))
+    softmax_layers = [l for l in m.modules() if type(l).__name__ == 'LutLayer' and l.parameterization == 'softmax']
+    set_hardness(m, 0.0)
+    assert all(l.selection == 'soft' for l in softmax_layers)
+    assert not m.bin_input and not any(b.bin_state or b.bin_block for b in m.blocks)
+    set_hardness(m, 1.0)
+    assert all(l.selection == 'hard_st' for l in softmax_layers)
+    assert m.bin_input and all(b.bin_state and b.bin_block for b in m.blocks)
+    # p=1 なら学習時の順伝播が回路 (eval) と一致する
+    x = (torch.rand(2, 30, 72) > 0.5).float()
+    m.train()
+    with torch.no_grad():
+        a = m(x)
+        m.eval()
+        b = m(x)
+    assert torch.equal(a.argmax(-1), b.argmax(-1))

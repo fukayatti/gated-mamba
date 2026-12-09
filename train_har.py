@@ -210,6 +210,36 @@ def memory_ablation(model, data: HAR, device, scale) -> float | None:
         logic_ssm.selective_scan = orig
 
 
+def set_hardness(model: LogicSSMLM, p: float, gen: torch.Generator | None = None) -> None:
+    """各層を確率 p で「回路と同じ計算」(hard_st ゲート選択 / 0/1 化) に、残りを soft にする.
+
+    p=0 で全部 soft、p=1 で全部回路と同じ。--harden-steps で p を 0 → 1 に上げていく (徐々に硬くする)。
+    """
+    from griffith_logic.layers.lut import LutLayer
+
+    def coin() -> bool:
+        return bool(torch.rand((), generator=gen) < p)
+
+    for m in model.modules():
+        if isinstance(m, LutLayer) and m.parameterization in ('softmax', 'warp'):
+            m.selection = 'hard_st' if coin() else 'soft'
+    for blk in model.blocks:
+        blk.bin_state = coin()
+        blk.bin_block = coin()
+    model.bin_input = coin()
+
+
+def load_run_model(run_dir: str, device):
+    """保存済みラン (info.json + best.pt) のモデルを読む. 教師や初期値に使う."""
+    info = json.loads((Path(run_dir) / 'info.json').read_text())
+
+    class _Shape:  # データを読まずにモデルの形だけ決める
+        in_bits, in_raw, n_classes = info.get('in_bits', 72), 9, len(LABELS)
+    model, inp = build_model(PRESETS[info['preset']], _Shape)
+    model.load_state_dict(torch.load(Path(run_dir) / 'best.pt', map_location=device, weights_only=False)['model'])
+    return model.to(device), inp
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--preset', choices=list(PRESETS), default='har_lut6')
@@ -224,6 +254,15 @@ def main():
     ap.add_argument('--out', default=None)
     ap.add_argument('--device', default='auto')
     ap.add_argument('--seed', type=int, default=0)
+    # soft で学んだ性能を回路へ移す方法 (組み合わせ可)
+    ap.add_argument('--init-from', default=None,
+                    help='このラン (例 runs/har/har_soft_s0) の best.pt の重みから始める (同じ構造のプリセットどうし)')
+    ap.add_argument('--teacher', default=None,
+                    help='このランのモデルを soft で動かした予測を教師にして蒸留する')
+    ap.add_argument('--kd-alpha', type=float, default=0.7, help='蒸留の損失の重み (残りは正解ラベル)')
+    ap.add_argument('--kd-temp', type=float, default=2.0, help='蒸留の温度')
+    ap.add_argument('--harden-steps', type=int, default=0,
+                    help='>0 なら soft から始め、このステップ数で各層を回路の計算にする確率を 0 → 1 に上げる')
     args = ap.parse_args()
 
     device = ('cuda' if torch.cuda.is_available() else 'cpu') if args.device == 'auto' else args.device
@@ -231,6 +270,21 @@ def main():
     data = make_data(args.preset, args.seed)
     model, inp = build_model(PRESETS[args.preset], data)
     model = model.to(device)
+    if args.init_from:
+        src = torch.load(Path(args.init_from) / 'best.pt', map_location=device, weights_only=False)['model']
+        model.load_state_dict(src)
+        print(f'initialized from {args.init_from}', flush=True)
+    teacher = None
+    if args.teacher:
+        teacher, t_inp = load_run_model(args.teacher, device)
+        assert t_inp == inp, '教師と生徒の入力の種類が違う'
+        teacher.train()  # 教師は soft (連続緩和) で動かす
+        for p_ in teacher.parameters():
+            p_.requires_grad_(False)
+        print(f'teacher: {args.teacher}', flush=True)
+    if args.harden_steps and not isinstance(model, LogicSSMLM):
+        raise SystemExit('--harden-steps は論理ゲートモデル専用です')
+    hard_gen = torch.Generator().manual_seed(args.seed + 7)
     lr = args.lr or (1e-2 if inp == 'bits' else 3e-3)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / args.warmup) * (
@@ -257,8 +311,18 @@ def main():
         x = (xb if inp == 'bits' else rb).to(device)
         y = yb.to(device)
         y[:, :args.burn_in] = -1
+        if args.harden_steps:
+            set_hardness(model, min(1.0, step / args.harden_steps), hard_gen)
         lg = model(x)
         loss = F.cross_entropy(lg.reshape(-1, data.n_classes), y.reshape(-1), ignore_index=-1)
+        if teacher is not None:
+            with torch.no_grad():
+                t_lg = teacher(x)
+            valid = y >= 0
+            T = args.kd_temp
+            kd = F.kl_div(F.log_softmax(lg[valid] / T, -1), F.softmax(t_lg[valid] / T, -1),
+                          reduction='batchmean') * T * T
+            loss = (1 - args.kd_alpha) * loss + args.kd_alpha * kd
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
