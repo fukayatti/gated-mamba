@@ -273,7 +273,16 @@ def main():
     if args.init_from:
         src = torch.load(Path(args.init_from) / 'best.pt', map_location=device, weights_only=False)['model']
         model.load_state_dict(src)
-        print(f'initialized from {args.init_from}', flush=True)
+        if getattr(model, 'log_tau_scale', None) is not None:
+            # soft で学習した温度は soft の出力用で、回路の整数票数に掛けると極端に過信して損失が爆発する
+            # (1 本目の fromsoft で学習の損失が 3〜5 になった)。回路の出力に合わせて較正し直してから始める
+            s0 = calibrate_scale(model, data, inp, device)
+            with torch.no_grad():
+                model.log_tau_scale.fill_(math.log(s0))
+            print(f'initialized from {args.init_from} (output temperature recalibrated for the circuit: {s0:.3f})',
+                  flush=True)
+        else:
+            print(f'initialized from {args.init_from}', flush=True)
     teacher = None
     if args.teacher:
         teacher, t_inp = load_run_model(args.teacher, device)
